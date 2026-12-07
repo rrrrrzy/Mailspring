@@ -13,6 +13,11 @@ describe('SystemTrayIconStore', function systemTrayIconStore() {
     return args[1];
   }
 
+  function getUnreadCount() {
+    const { args } = (ipcRenderer.send as jasmine.Spy).calls[0];
+    return args[3];
+  }
+
   describe('_getIconImageData', () => {
     it('shows inbox zero icon when isInboxZero and window is focused', () => {
       spyOn(BadgeStore, 'unread').andReturn(0);
@@ -35,6 +40,7 @@ describe('SystemTrayIconStore', function systemTrayIconStore() {
       spyOn(BadgeStore, 'total').andReturn(123123);
       this.iconStore._updateIcon();
       expect(getIconPath()).toEqual(this.iconStore.inboxFullUnreadIcon());
+      expect(getUnreadCount()).toBe(102);
     });
 
     it('shows inbox full /alt/ icon when not isInboxZero and window is blurred', () => {
@@ -70,11 +76,16 @@ describe('SystemTrayIconStore', function systemTrayIconStore() {
   });
 
   describe('updating the icon based on focus and blur', () => {
+    beforeEach(() => {
+      spyOn(BadgeStore, 'unread');
+    });
+
     it('always shows inbox full icon when the window gets focused', () => {
       spyOn(BadgeStore, 'total').andReturn(1);
       this.iconStore._onWindowFocus();
       const path = getIconPath();
       expect(path).toBe(this.iconStore.inboxFullUnreadIcon());
+      expect(getUnreadCount()).toBe(0);
     });
 
     it('shows inbox full /alt/ icon ONLY when window is currently backgrounded and total count changes', () => {

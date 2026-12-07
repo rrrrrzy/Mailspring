@@ -24,13 +24,17 @@ Current / Intended Behavior:
 */
 class SystemTrayIconStore {
   _windowBackgrounded = false;
-  _unsubscribers: (() => void)[];
+  _unsubscribers?: (() => void)[];
   _onNativeThemeUpdated = () => this._updateIcon();
 
   activate() {
+    if (!AppEnv.isMainWindow()) return;
+
     this._updateIcon();
     this._unsubscribers = [];
     this._unsubscribers.push(BadgeStore.listen(this._updateIcon));
+    const sub = AppEnv.config.onDidChange('core.workspace.trayIconStyle', this._updateIcon);
+    this._unsubscribers.push(() => sub.dispose());
 
     window.addEventListener('browser-window-show', this._onWindowFocus);
     window.addEventListener('browser-window-focus', this._onWindowFocus);
@@ -49,7 +53,7 @@ class SystemTrayIconStore {
   }
 
   deactivate() {
-    this._unsubscribers.forEach((unsub) => unsub());
+    this._unsubscribers?.forEach((unsub) => unsub());
   }
 
   _onWindowBackgrounded = () => {
@@ -135,7 +139,8 @@ class SystemTrayIconStore {
 
   _updateIcon = () => {
     const unread = BadgeStore.unread();
-    const unreadString = (+unread).toLocaleString();
+    const unreadCount = typeof unread === 'number' && Number.isFinite(unread) ? unread : 0;
+    const unreadString = unreadCount > 0 ? unreadCount.toLocaleString() : '';
     const isInboxZero = BadgeStore.total() === 0;
 
     const newMessagesIconStyle = AppEnv.config.get('core.workspace.trayIconStyle') || 'blue';
@@ -150,7 +155,7 @@ class SystemTrayIconStore {
         iconPath = this._windowBackgrounded ? this.inboxFullNewIcon() : this.inboxFullUnreadIcon();
       }
     }
-    ipcRenderer.send('update-system-tray', iconPath, unreadString);
+    ipcRenderer.send('update-system-tray', iconPath, unreadString, unreadCount);
   };
 }
 

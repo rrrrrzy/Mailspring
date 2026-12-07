@@ -58,6 +58,11 @@ export default {
             default: 'blue',
             enum: ['blue', 'red', 'none'],
           },
+          trayShowUnreadCount: {
+            type: 'boolean',
+            default: true,
+            title: localized('Show unread count next to menu bar icon'),
+          },
           traySystemTheme: {
             type: 'string',
             default: 'automatic',

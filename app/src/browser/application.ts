@@ -612,9 +612,13 @@ export default class Application extends EventEmitter {
     });
 
     // System Tray
-    onFromMailspringWindows(ipcMain, 'update-system-tray', (event, iconPath, unreadString) => {
-      this.systemTrayManager.updateTraySettings(iconPath, unreadString);
-    });
+    onFromMailspringWindows(
+      ipcMain,
+      'update-system-tray',
+      (event, iconPath, unreadString, unreadCount) => {
+        this.systemTrayManager.updateTraySettings(iconPath, unreadString, unreadCount);
+      }
+    );
 
     onFromMailspringWindows(ipcMain, 'set-badge-value', (event, value) => {
       if (app.dock && app.dock.setBadge) {

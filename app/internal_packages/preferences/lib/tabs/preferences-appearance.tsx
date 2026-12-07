@@ -183,16 +183,41 @@ class AppearanceModeSwitch extends React.Component<
   }
 }
 
-class TrayIconStylePicker extends React.Component<{ config: ConfigLike }> {
+class TrayIconStylePicker extends React.Component<
+  { config: ConfigLike },
+  { style: string; showCount: boolean }
+> {
   kp = 'core.workspace.trayIconStyle';
+  countKp = 'core.workspace.trayShowUnreadCount';
+
+  state = {
+    style: this.props.config.get(this.kp) || 'blue',
+    showCount: !!this.props.config.get(this.countKp),
+  };
+
+  componentDidUpdate(prevProps: { config: ConfigLike }) {
+    if (prevProps.config !== this.props.config) {
+      this.setState({
+        style: this.props.config.get(this.kp) || 'blue',
+        showCount: !!this.props.config.get(this.countKp),
+      });
+    }
+  }
 
   onChangeTrayIconStyle = (e: React.ChangeEvent<HTMLInputElement>) => {
-    this.props.config.set(this.kp, e.target.value);
+    const style = e.target.value;
+    this.setState({ style });
+    this.props.config.set(this.kp, style);
+  };
+
+  onChangeShowUnreadCount = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const showCount = e.target.checked;
+    this.setState({ showCount });
+    this.props.config.set(this.countKp, showCount);
   };
 
   render() {
     const systemTrayIconScore = new SystemTrayIconStore();
-    const val = this.props.config.get(this.kp) || 'blue';
 
     const options = [
       [
@@ -230,7 +255,7 @@ class TrayIconStylePicker extends React.Component<{ config: ConfigLike }> {
                 type="radio"
                 value={enumValue}
                 name="trayIconStyle"
-                checked={val === enumValue}
+                checked={this.state.style === enumValue}
                 onChange={this.onChangeTrayIconStyle}
               />
               <img src={icon} style={{ height: 16, width: 16 }} />
@@ -241,6 +266,28 @@ class TrayIconStylePicker extends React.Component<{ config: ConfigLike }> {
             </label>
           </div>
         ))}
+        {process.platform === 'darwin' && (
+          <div>
+            <label>
+              <input
+                type="checkbox"
+                checked={this.state.showCount}
+                disabled={this.state.style === 'none'}
+                onChange={this.onChangeShowUnreadCount}
+                aria-describedby="tray-show-unread-count-note"
+              />{' '}
+              {localized('Show unread count next to menu bar icon')}
+            </label>
+            <div
+              id="tray-show-unread-count-note"
+              style={{ paddingLeft: 24, fontSize: '0.9em', opacity: 0.7 }}
+            >
+              {this.state.style === 'none'
+                ? localized('(Unavailable while unread status indication is turned off.)')
+                : localized('(Displays 1–99 or 99+ next to the menu bar icon.)')}
+            </div>
+          </div>
+        )}
       </section>
     );
   }

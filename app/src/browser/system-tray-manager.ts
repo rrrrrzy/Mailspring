@@ -2,6 +2,7 @@ import path from 'path';
 import { app, BrowserWindow, Tray, Menu, nativeImage, NativeImage, nativeTheme } from 'electron';
 import { localized } from '../intl';
 import { waitForStatusNotifierHost } from './sni-host';
+import { formatTrayTitle } from './tray-title';
 import Application from './application';
 
 // Windows remembers whether a tray icon is pinned to the taskbar or hidden in the
@@ -52,11 +53,11 @@ function _getMenuTemplate(platform: string, application: Application) {
   return template;
 }
 
-function _getTooltip(unreadString: string) {
+function _getTooltip(unreadString: string | null) {
   return unreadString ? `${unreadString} unread messages` : '';
 }
 
-function _getIcon(iconPath: string) {
+function _getIcon(iconPath: string | null) {
   if (!iconPath) {
     return nativeImage.createEmpty();
   }
@@ -64,11 +65,13 @@ function _getIcon(iconPath: string) {
 }
 
 class SystemTrayManager {
-  _iconPath = null;
-  _unreadString = null;
-  _tray = null;
+  _iconPath: string | null = null;
+  _unreadString: string | null = null;
+  _unreadCount = 0;
+  _tray: Tray | null = null;
+  _trayTitle: string | null = null;
   _awaitingTrayHost = false;
-  _platform: string = null;
+  _platform: string;
   _application: Application;
   _startedInBackground: boolean;
   _hasShownWindow = false;
@@ -83,6 +86,12 @@ class SystemTrayManager {
     this.initTray();
 
     if (platform === 'darwin') {
+      this._application.config.onDidChange(
+        'core.workspace.trayShowUnreadCount',
+        this._updateTrayTitle
+      );
+      this._application.config.onDidChange('core.workspace.trayIconStyle', this._updateTrayTitle);
+
       const watchWindow = (win: BrowserWindow) => {
         if (win.isDestroyed()) return;
         if (win.isVisible() || win.isMinimized()) this._hasShownWindow = true;
@@ -230,11 +239,13 @@ class SystemTrayManager {
     }
 
     this._tray = _createTray(this._platform, _getIcon(this._iconPath || this._defaultIconPath()));
+    this._trayTitle = null;
     this._tray.setToolTip(_getTooltip(this._unreadString));
     this._tray.addListener('click', this._onClick);
     this._tray.setContextMenu(
       Menu.buildFromTemplate(_getMenuTemplate(this._platform, this._application) as any)
     );
+    this._updateTrayTitle();
   }
 
   _onClick = () => {
@@ -248,7 +259,20 @@ class SystemTrayManager {
     }
   };
 
-  updateTraySettings(iconPath: string, unreadString: string) {
+  _updateTrayTitle = () => {
+    if (this._platform !== 'darwin' || !this._tray) return;
+
+    const showUnreadCount =
+      this._application.config.get('core.workspace.trayShowUnreadCount') !== false;
+    const trayIconStyle = this._application.config.get('core.workspace.trayIconStyle') || 'blue';
+    const nextTitle = formatTrayTitle(this._unreadCount, showUnreadCount, trayIconStyle);
+    if (this._trayTitle !== nextTitle) {
+      this._trayTitle = nextTitle;
+      this._tray.setTitle(nextTitle, { fontType: 'monospacedDigit' });
+    }
+  };
+
+  updateTraySettings(iconPath: string, unreadString: string, unreadCount = 0) {
     if (this._iconPath !== iconPath) {
       this._iconPath = iconPath;
       if (this._tray) this._tray.setImage(_getIcon(this._iconPath));
@@ -257,9 +281,13 @@ class SystemTrayManager {
       this._unreadString = unreadString;
       if (this._tray) this._tray.setToolTip(_getTooltip(unreadString));
     }
+    this._unreadCount =
+      typeof unreadCount === 'number' && Number.isFinite(unreadCount) ? unreadCount : 0;
+    this._updateTrayTitle();
   }
 
   destroyTray() {
+    this._trayTitle = null;
     // Due to https://github.com/electron/electron/issues/17622
     // we cannot destroy the tray icon on linux.
     if (this._tray && process.platform !== 'linux') {
