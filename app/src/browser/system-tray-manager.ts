@@ -98,8 +98,7 @@ class SystemTrayManager {
         watchWindow(win);
         this._updateDock();
       });
-      app.on('hide', this._updateDock);
-      app.on('show', this._updateDock);
+      app.on('did-become-active', this._updateDock);
       this._updateDock();
     }
 
