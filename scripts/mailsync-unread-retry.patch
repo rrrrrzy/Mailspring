@@ -1,8 +1,47 @@
+diff --git a/MailSync/SyncWorker.cpp b/MailSync/SyncWorker.cpp
+index 0270373..54a4ddd 100644
+--- a/MailSync/SyncWorker.cpp
++++ b/MailSync/SyncWorker.cpp
+@@ -233,6 +233,12 @@ void SyncWorker::idleCycleIteration()
+         return;
+     }
+ 
++    // A failed task can leave MailCore disconnected or waiting to replace a dead stream.
++    session.loginIfNeeded(&err);
++    if (err != ErrorCode::ErrorNone) {
++        throw SyncException(err, "loginIfNeeded after tasks");
++    }
++
+     // Identify the preferred idle folder (inbox / all)
+     
+     Query q = Query().equal("accountId", account->id()).equal("role", "inbox");
+@@ -279,6 +285,9 @@ void SyncWorker::idleCycleIteration()
+         deleteVanishedUIDs(*inbox, session.takeVanishedMessages(&path), "this connection");
+ 
+         IMAPFolderStatus remoteStatus = session.folderStatus(&path, &err);
++        if (err != ErrorCode::ErrorNone) {
++            throw SyncException(err, "folderStatus in idleCycleIteration");
++        }
+ 
+         // Note: If we have CONDSTORE but don't have QRESYNC, this if/else may result
+         // in us not seeing "vanished" messages until the next shallow sync iteration.
+@@ -314,6 +323,11 @@ void SyncWorker::idleCycleIteration()
+         idleShouldReloop = false;
+         return;
+     }
++    // Folder and body sync can also lose the connection. Arm IDLE on the stream idle() will use.
++    session.loginIfNeeded(&err);
++    if (err != ErrorCode::ErrorNone) {
++        throw SyncException(err, "loginIfNeeded before IDLE");
++    }
+     if (session.setupIdle()) {
+         {
+             // Checked again under idleMtx, after setupIdle: an idleInterrupt() either lands
 diff --git a/MailSync/TaskProcessor.cpp b/MailSync/TaskProcessor.cpp
-index e0e462f..48d3464 100644
+index e0e462f..d0f2d66 100644
 --- a/MailSync/TaskProcessor.cpp
 +++ b/MailSync/TaskProcessor.cpp
-@@ -414,10 +414,34 @@ void _applyUnreadInIMAPFolder(IMAPSession * session, MailStore * store, string a
+@@ -414,10 +414,49 @@ void _applyUnreadInIMAPFolder(IMAPSession * session, MailStore * store, string a
      ErrorCode err = ErrorCode::ErrorNone;
      String * path = AS_MCSTR(source.path());
      IndexSet * uids = _uidsOf(items);
@@ -13,15 +52,30 @@ index e0e462f..48d3464 100644
 +    const auto kind = data["unread"].get<bool>() ? IMAPStoreFlagsRequestKindRemove : IMAPStoreFlagsRequestKindAdd;
 +    session->storeFlagsByUID(path, uids, kind, MessageFlagSeen, &err);
 +    constexpr int maxRetries = 3;
++    constexpr time_t maxRetryTimeout = 10;
++    const time_t previousTimeout = session->timeout();
++    struct RestoreTimeout {
++        IMAPSession * session;
++        time_t timeout;
++        ~RestoreTimeout() { session->setTimeout(timeout); }
++    } restoreTimeout{session, previousTimeout};
++
 +    for (int retry = 1; err == ErrorCode::ErrorConnection && retry <= maxRetries; ++retry) {
 +        auto logger = spdlog::get("logger");
 +        logger->info("ChangeUnreadTask retry {}/{}: reconnecting after ErrorConnection", retry, maxRetries);
 +        session->disconnect();
++        if (previousTimeout == 0 || previousTimeout > maxRetryTimeout) {
++            session->setTimeout(maxRetryTimeout);
++        }
 +        session->selectIfNeeded(path, &err);
 +        if (err != ErrorCode::ErrorNone) {
 +            auto error = SyncException(err, "reselect before storeFlagsByUID");
 +            logger->warn("ChangeUnreadTask retry {}/{}: select failed ({})", retry, maxRetries, error.key);
-+            if (err != ErrorCode::ErrorConnection || retry == maxRetries) {
++            if (err != ErrorCode::ErrorConnection) {
++                session->disconnect();
++                throw error;
++            }
++            if (retry == maxRetries) {
 +                throw error;
 +            }
 +            continue;
@@ -41,6 +95,28 @@ index e0e462f..48d3464 100644
      }
      if (err != ErrorCode::ErrorNone) {
          throw SyncException(err, "storeFlagsByUID");
+diff --git a/Vendor/mailcore2/src/core/imap/MCIMAPSession.cpp b/Vendor/mailcore2/src/core/imap/MCIMAPSession.cpp
+index f2cfd03..25a50e3 100644
+--- a/Vendor/mailcore2/src/core/imap/MCIMAPSession.cpp
++++ b/Vendor/mailcore2/src/core/imap/MCIMAPSession.cpp
+@@ -535,7 +535,17 @@ ConnectionType IMAPSession::connectionType()
+ 
+ void IMAPSession::setTimeout(time_t timeout)
+ {
++    if (mTimeout == timeout) {
++        return;
++    }
+     mTimeout = timeout;
++    if (mImap != NULL) {
++        mailimap_set_timeout(mImap, timeout);
++        // An open connection keeps its own timeout after the session is set up.
++        if (mImap->imap_stream != NULL) {
++            mailstream_low_set_timeout(mailstream_get_low(mImap->imap_stream), timeout);
++        }
++    }
+ }
+ 
+ time_t IMAPSession::timeout()
 diff --git a/test/fakeimap/server.py b/test/fakeimap/server.py
 index a866eb5..d736734 100644
 --- a/test/fakeimap/server.py
@@ -104,16 +180,18 @@ index aa2c4b9..2455641 100644
                  return False
 diff --git a/test/scenarios/unread-write-retry.yaml b/test/scenarios/unread-write-retry.yaml
 new file mode 100644
-index 0000000..3793176
+index 0000000..ba8e062
 --- /dev/null
 +++ b/test/scenarios/unread-write-retry.yaml
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,84 @@
 +name: unread-write-retry
 +description: Retry only connection failures writing Seen, with at most three reconnects per folder.
 +servers:
 +  - {fake: netease-coremail}
++  - {fake: dovecot}
++  - {fake: dovecot-without-condstore-qresync}
 +mailboxes:
-+  INBOX: {messages: 6}
++  INBOX: {messages: 8}
 +steps:
 +  - wait: quiescent
 +  - client.task: {__cls: ChangeUnreadTask, messages: {mailbox: INBOX, uids: [1]}, unread: true}
@@ -142,6 +220,20 @@ index 0000000..3793176
 +    as: lost_ack
 +  - wait: {task: lost_ack, timeout: 30}
 +  - wait: quiescent
++  # Each fault is armed while the background worker is asleep, then the STORE drop
++  # forces a new foreground connection for the matching SELECT or LOGIN.
++  - server.drop_session: {at: {hook: before_command, command: "^UID STORE 7 "}}
++  - server.drop_session: {at: {hook: before_command, command: "^SELECT ", every: true, times: 3}}
++  - client.task: {__cls: ChangeUnreadTask, messages: {mailbox: INBOX, uids: [7]}, unread: true}
++    as: select_dropped
++  - wait: {task: select_dropped, timeout: 30}
++  - wait: quiescent
++  - server.drop_session: {at: {hook: before_command, command: "^UID STORE 8 "}}
++  - server.reject: {at: {hook: before_command, command: "^LOGIN "}, code: AUTHENTICATIONFAILED}
++  - client.task: {__cls: ChangeUnreadTask, messages: {mailbox: INBOX, uids: [8]}, unread: true}
++    as: login_rejected
++  - wait: {task: login_rejected, timeout: 30}
++  - wait: quiescent
 +  - server.drop_session: {uidvalidity: 987654, at: {hook: before_command, command: "^UID STORE 6 "}}
 +  - client.task: {__cls: ChangeUnreadTask, messages: {mailbox: INBOX, uids: [6]}, unread: true}
 +    as: new_uid_epoch
@@ -149,12 +241,22 @@ index 0000000..3793176
 +  - wait: quiescent
 +  - sync: pass
 +expect:
-+  task_error: {first: null, third_retry: null, exhausted: ErrorConnection, rejected: ErrorStore, lost_ack: null, new_uid_epoch: uidvalidity-changed}
++  task_error:
++    first: null
++    third_retry: null
++    exhausted: ErrorConnection
++    rejected: ErrorStore
++    lost_ack: null
++    select_dropped: ErrorConnection
++    login_rejected: ErrorAuthentication
++    new_uid_epoch: uidvalidity-changed
 +  log_count:
-+    'ChangeUnreadTask retry \d/3: reconnecting': 8
++    'ChangeUnreadTask retry \d/3: reconnecting': 12
 +    'ChangeUnreadTask retry 3/3: STORE success': 1
 +    'ChangeUnreadTask retry 3/3: STORE ErrorConnection': 1
 +    'ChangeUnreadTask retry 1/3: STORE success': 1
++    'ChangeUnreadTask retry \d/3: select failed \(ErrorConnection\)': 3
++    'ChangeUnreadTask retry 1/3: select failed \(ErrorAuthentication\)': 1
 +    'UIDVALIDITY unavailable or changed': 1
 +  server_has:
 +    INBOX:

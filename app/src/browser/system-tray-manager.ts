@@ -70,15 +70,26 @@ class SystemTrayManager {
   _awaitingTrayHost = false;
   _platform: string = null;
   _application: Application;
+  _startedInBackground: boolean;
+  _hasShownWindow = false;
+  _dockUpdateRunning = false;
+  _dockUpdatePending = false;
+  _dockHideAfter = 0;
 
   constructor(platform: string, application: Application) {
     this._platform = platform;
     this._application = application;
+    this._startedInBackground = Boolean(application.windowManager?.initializeInBackground);
     this.initTray();
 
     if (platform === 'darwin') {
       const watchWindow = (win: BrowserWindow) => {
-        win.on('show', this._updateDock);
+        if (win.isDestroyed()) return;
+        if (win.isVisible() || win.isMinimized()) this._hasShownWindow = true;
+        win.on('show', () => {
+          this._hasShownWindow = true;
+          this._updateDock();
+        });
         win.on('hide', this._updateDock);
         win.on('closed', this._updateDock);
       };
@@ -87,6 +98,8 @@ class SystemTrayManager {
         watchWindow(win);
         this._updateDock();
       });
+      app.on('hide', this._updateDock);
+      app.on('show', this._updateDock);
       this._updateDock();
     }
 
@@ -102,20 +115,72 @@ class SystemTrayManager {
 
   // Read the final window state after Electron finishes dispatching the event.
   _updateDock = () => {
-    setImmediate(() => {
-      if (this._application.isQuitting() || !app.dock) return;
-      const needsDock =
-        !this._tray ||
-        BrowserWindow.getAllWindows().some(win => win.isVisible() || win.isMinimized());
-      if (needsDock && !app.dock.isVisible()) {
-        void app.dock.show();
-      } else if (!needsDock && app.dock.isVisible()) {
-        app.dock.hide();
+    this._dockUpdatePending = true;
+    if (this._dockUpdateRunning) return;
+    this._dockUpdateRunning = true;
+    setImmediate(async () => {
+      let justShowedDock = false;
+      try {
+        while (this._dockUpdatePending) {
+          this._dockUpdatePending = false;
+          const dock = app.dock;
+          if (this._application.isQuitting() || !dock) return;
+          try {
+            const hasShownWindow = BrowserWindow.getAllWindows().some(
+              win => !win.isDestroyed() && (win.isVisible() || win.isMinimized())
+            );
+            this._hasShownWindow ||= hasShownWindow;
+            const appHidden = typeof app.isHidden === 'function' && app.isHidden();
+            const needsDock =
+              !this._tray ||
+              (!this._startedInBackground && !this._hasShownWindow) ||
+              appHidden ||
+              hasShownWindow;
+            const dockWasJustShown = justShowedDock;
+            const dockVisible = dockWasJustShown || dock.isVisible();
+            justShowedDock = false;
+            if (needsDock && !dockVisible) {
+              // Electron ignores hide() within one second of show().
+              this._dockHideAfter = Date.now() + 1000;
+              await dock.show();
+              justShowedDock = true;
+              this._dockUpdatePending = true;
+            } else if (!needsDock && dockVisible) {
+              const delay = this._dockHideAfter - Date.now();
+              if (delay > 0) {
+                await new Promise(resolve => setTimeout(resolve, delay));
+                this._dockUpdatePending = true;
+              } else {
+                dock.hide();
+              }
+            } else if (
+              dockWasJustShown &&
+              !appHidden &&
+              BrowserWindow.getAllWindows().some(win => !win.isDestroyed() && win.isVisible())
+            ) {
+              app.focus({ steal: true });
+            }
+          } catch (error) {
+            console.error('Failed to update the Dock icon', error);
+          }
+        }
+      } finally {
+        this._dockUpdateRunning = false;
       }
     });
   };
 
   _defaultIconPath() {
+    if (this._platform === 'darwin') {
+      return path.join(
+        this._application.resourcePath,
+        'internal_packages',
+        'system-tray',
+        'assets',
+        'darwin',
+        'MenuItem-Inbox-Zero-Template.png'
+      );
+    }
     if (this._platform !== 'linux') return null;
 
     const traySystemTheme =

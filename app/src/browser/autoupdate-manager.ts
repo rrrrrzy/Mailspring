@@ -71,6 +71,11 @@ export default class AutoUpdateManager extends EventEmitter {
   };
 
   setupAutoUpdater() {
+    if (process.platform === 'darwin') {
+      this.setState(UnsupportedState);
+      return;
+    }
+
     if (process.platform === 'win32') {
       const Impl = require('./autoupdate-impl-win32').default;
       autoUpdater = new Impl();
@@ -163,6 +168,7 @@ export default class AutoUpdateManager extends EventEmitter {
   }
 
   check({ hidePopups }: { hidePopups?: boolean } = {}) {
+    if (this.state === UnsupportedState || !autoUpdater) return;
     this.updateFeedURL();
     if (!hidePopups) {
       autoUpdater.once('update-not-available', this.onUpdateNotAvailable);
@@ -172,6 +178,7 @@ export default class AutoUpdateManager extends EventEmitter {
   }
 
   install() {
+    if (this.state === UnsupportedState || !autoUpdater) return;
     autoUpdater.quitAndInstall();
   }
 
