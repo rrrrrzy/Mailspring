@@ -144,6 +144,13 @@ export default {
             ],
             title: localized('When reading messages, mark as read'),
           },
+          unreadWriteRetries: {
+            type: 'integer',
+            default: 3,
+            enum: [0, 1, 2, 3, 5, 8],
+            enumLabels: [localized('No retries'), '1', '2', '3', '5', '8'],
+            title: localized('Retry IMAP read/unread changes after a dropped connection'),
+          },
           autoloadImages: {
             type: 'boolean',
             default: true,

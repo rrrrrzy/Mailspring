@@ -38,10 +38,10 @@ index 0270373..54a4ddd 100644
          {
              // Checked again under idleMtx, after setupIdle: an idleInterrupt() either lands
 diff --git a/MailSync/TaskProcessor.cpp b/MailSync/TaskProcessor.cpp
-index e0e462f..d0f2d66 100644
+index e0e462f..a40f274 100644
 --- a/MailSync/TaskProcessor.cpp
 +++ b/MailSync/TaskProcessor.cpp
-@@ -414,10 +414,49 @@ void _applyUnreadInIMAPFolder(IMAPSession * session, MailStore * store, string a
+@@ -414,10 +414,56 @@ void _applyUnreadInIMAPFolder(IMAPSession * session, MailStore * store, string a
      ErrorCode err = ErrorCode::ErrorNone;
      String * path = AS_MCSTR(source.path());
      IndexSet * uids = _uidsOf(items);
@@ -51,47 +51,54 @@ index e0e462f..d0f2d66 100644
 -        session->storeFlagsByUID(path, uids, IMAPStoreFlagsRequestKindRemove, MessageFlagSeen, &err);
 +    const auto kind = data["unread"].get<bool>() ? IMAPStoreFlagsRequestKindRemove : IMAPStoreFlagsRequestKindAdd;
 +    session->storeFlagsByUID(path, uids, kind, MessageFlagSeen, &err);
-+    constexpr int maxRetries = 3;
-+    constexpr time_t maxRetryTimeout = 10;
-+    const time_t previousTimeout = session->timeout();
-+    struct RestoreTimeout {
-+        IMAPSession * session;
-+        time_t timeout;
-+        ~RestoreTimeout() { session->setTimeout(timeout); }
-+    } restoreTimeout{session, previousTimeout};
++    int maxRetries = 3;
++    const auto retryConfig = data.find("unreadWriteRetries");
++    if (retryConfig != data.end() && retryConfig->is_number_integer()) {
++        maxRetries = std::max(0, std::min(8, retryConfig->get<int>()));
++    }
 +
-+    for (int retry = 1; err == ErrorCode::ErrorConnection && retry <= maxRetries; ++retry) {
-+        auto logger = spdlog::get("logger");
-+        logger->info("ChangeUnreadTask retry {}/{}: reconnecting after ErrorConnection", retry, maxRetries);
-+        session->disconnect();
-+        if (previousTimeout == 0 || previousTimeout > maxRetryTimeout) {
-+            session->setTimeout(maxRetryTimeout);
-+        }
-+        session->selectIfNeeded(path, &err);
-+        if (err != ErrorCode::ErrorNone) {
-+            auto error = SyncException(err, "reselect before storeFlagsByUID");
-+            logger->warn("ChangeUnreadTask retry {}/{}: select failed ({})", retry, maxRetries, error.key);
-+            if (err != ErrorCode::ErrorConnection) {
-+                session->disconnect();
-+                throw error;
++    if (err == ErrorCode::ErrorConnection && maxRetries > 0) {
++        constexpr time_t maxRetryTimeout = 10;
++        const time_t previousTimeout = session->timeout();
++        struct RestoreTimeout {
++            IMAPSession * session;
++            time_t timeout;
++            ~RestoreTimeout() { session->setTimeout(timeout); }
++        } restoreTimeout{session, previousTimeout};
++
++        for (int retry = 1; err == ErrorCode::ErrorConnection && retry <= maxRetries; ++retry) {
++            auto logger = spdlog::get("logger");
++            logger->info("ChangeUnreadTask retry {}/{}: reconnecting after ErrorConnection", retry, maxRetries);
++            session->disconnect();
++            if (previousTimeout == 0 || previousTimeout > maxRetryTimeout) {
++                session->setTimeout(maxRetryTimeout);
 +            }
-+            if (retry == maxRetries) {
-+                throw error;
++            session->selectIfNeeded(path, &err);
++            if (err != ErrorCode::ErrorNone) {
++                auto error = SyncException(err, "reselect before storeFlagsByUID");
++                logger->warn("ChangeUnreadTask retry {}/{}: select failed ({})", retry, maxRetries, error.key);
++                if (err != ErrorCode::ErrorConnection) {
++                    session->disconnect();
++                    throw error;
++                }
++                if (retry == maxRetries) {
++                    throw error;
++                }
++                continue;
 +            }
-+            continue;
-+        }
 +
-+        const auto & status = source.localStatus();
-+        const auto uidValidity = status.find(LS_UIDVALIDITY);
-+        if (uidValidity == status.end() || !uidValidity->is_number_integer() ||
-+            session->uidValidity() == 0 || *uidValidity != session->uidValidity()) {
-+            logger->warn("ChangeUnreadTask retry {}/{}: UIDVALIDITY unavailable or changed", retry, maxRetries);
-+            throw SyncException("uidvalidity-changed", "reselect before storeFlagsByUID", false);
-+        }
++            const auto & status = source.localStatus();
++            const auto uidValidity = status.find(LS_UIDVALIDITY);
++            if (uidValidity == status.end() || !uidValidity->is_number_integer() ||
++                session->uidValidity() == 0 || *uidValidity != session->uidValidity()) {
++                logger->warn("ChangeUnreadTask retry {}/{}: UIDVALIDITY unavailable or changed", retry, maxRetries);
++                throw SyncException("uidvalidity-changed", "reselect before storeFlagsByUID", false);
++            }
 +
-+        session->storeFlagsByUID(path, uids, kind, MessageFlagSeen, &err);
-+        const auto result = err == ErrorCode::ErrorNone ? "success" : SyncException(err, "").key;
-+        logger->info("ChangeUnreadTask retry {}/{}: STORE {}", retry, maxRetries, result);
++            session->storeFlagsByUID(path, uids, kind, MessageFlagSeen, &err);
++            const auto result = err == ErrorCode::ErrorNone ? "success" : SyncException(err, "").key;
++            logger->info("ChangeUnreadTask retry {}/{}: STORE {}", retry, maxRetries, result);
++        }
      }
      if (err != ErrorCode::ErrorNone) {
          throw SyncException(err, "storeFlagsByUID");
@@ -178,6 +185,54 @@ index aa2c4b9..2455641 100644
                  return False
              if once and not claim.acquire(blocking=False):
                  return False
+diff --git a/test/scenarios/unread-write-retry-limit.yaml b/test/scenarios/unread-write-retry-limit.yaml
+new file mode 100644
+index 0000000..d815f40
+--- /dev/null
++++ b/test/scenarios/unread-write-retry-limit.yaml
+@@ -0,0 +1,42 @@
++name: unread-write-retry-limit
++description: Apply each read-state task's reconnect retry limit to its STORE operation.
++servers:
++  - {fake: netease-coremail}
++  - {fake: dovecot}
++mailboxes:
++  INBOX: {messages: 3}
++steps:
++  - wait: quiescent
++  - server.drop_session: {at: {hook: before_command, command: "^UID STORE 1 "}}
++  - client.task: {__cls: ChangeUnreadTask, messages: {mailbox: INBOX, uids: [1]}, unread: true, unreadWriteRetries: 0}
++    as: no_retries
++  - wait: {task: no_retries, timeout: 30}
++  - assert:
++      log_count:
++        'ChangeUnreadTask retry ': 0
++  - wait: quiescent
++  - server.flags: {mailbox: INBOX, uids: [2], remove: ["\\Seen"]}
++  - sync: pass
++  - server.drop_session: {at: {hook: before_command, command: "^UID STORE 2 "}}
++  - client.task: {__cls: ChangeUnreadTask, messages: {mailbox: INBOX, uids: [2]}, unread: false, unreadWriteRetries: 1}
++    as: recovered
++  - wait: {task: recovered, timeout: 30}
++  - wait: quiescent
++  - server.drop_session: {at: {hook: before_command, command: "^UID STORE 3 ", every: true, times: 2}}
++  - client.task: {__cls: ChangeUnreadTask, messages: {mailbox: INBOX, uids: [3]}, unread: true, unreadWriteRetries: 1}
++    as: exhausted
++  - wait: {task: exhausted, timeout: 30}
++  - wait: quiescent
++  - sync: pass
++expect:
++  task_error:
++    no_retries: ErrorConnection
++    recovered: null
++    exhausted: ErrorConnection
++  log_count:
++    'ChangeUnreadTask retry .*: reconnecting': 2
++    'ChangeUnreadTask retry 1/1: reconnecting': 2
++    'ChangeUnreadTask retry 1/1: STORE success': 1
++    'ChangeUnreadTask retry 1/1: STORE ErrorConnection': 1
++  db_matches_server: {}
++  running: true
 diff --git a/test/scenarios/unread-write-retry.yaml b/test/scenarios/unread-write-retry.yaml
 new file mode 100644
 index 0000000..ba8e062

@@ -22,5 +22,5 @@ export function formatTrayTitle(
     return '';
   }
   const text = count > MAX_TRAY_BADGE_COUNT ? `${MAX_TRAY_BADGE_COUNT}+` : String(count);
-  return ` ${text}`;
+  return text;
 }
